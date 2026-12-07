@@ -1,4 +1,5 @@
 #include "conv2d.cuh"
+#include "conv2d-tc.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
 
@@ -337,6 +338,9 @@ static void conv2d_cuda_f32(const float * X_D, const float * K_D, float * Y_D, c
 void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * kernel = dst->src[0];
     const ggml_tensor * input  = dst->src[1];
+    if (ggml_cuda_conv2d_tc(ctx, dst, nullptr)) {
+        return;
+    }
     float *             K_D    = (float *) kernel->data;
     const float *       X_D    = (const float *) input->data;
     float *             Y_D    = (float *) dst->data;

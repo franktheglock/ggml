@@ -82,24 +82,32 @@ static __global__ void sage_key_mean(const float* k, float* mean, int length) {
 
 template <int D, int TOKENS, bool SMOOTH>
 static __global__ void sage_quantize(const float* input, const float* mean, int8_t* output, float* scales, int length) {
-    constexpr int VALUES = D * TOKENS / 256;
-    const int head       = blockIdx.y;
-    const int first      = blockIdx.x * TOKENS * D;
-    const size_t base    = size_t(head) * length * D;
-    float values[VALUES];
+    constexpr int V4    = (D * TOKENS) / (256 * 4);
+    const int head      = blockIdx.y;
+    const int first4    = blockIdx.x * TOKENS * (D / 4);
+    const int limit4    = length * (D / 4);
+    const float4* in4   = reinterpret_cast<const float4*>(input + size_t(head) * length * D);
+    const float4* mean4 = SMOOTH ? reinterpret_cast<const float4*>(mean + size_t(head) * D) : nullptr;
+    uint32_t* out32     = reinterpret_cast<uint32_t*>(output + size_t(head) * length * D);
+
+    float4 values[V4];
     float amax = 1e-7f;
 #pragma unroll
-    for (int i = 0; i < VALUES; ++i) {
-        const int index = first + threadIdx.x + i * 256;
-        float value     = 0.0f;
-        if (index < length * D) {
-            value = input[base + index];
+    for (int i = 0; i < V4; ++i) {
+        const int idx4 = first4 + threadIdx.x + i * 256;
+        float4 v       = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (idx4 < limit4) {
+            v = in4[idx4];
             if constexpr (SMOOTH) {
-                value -= mean[size_t(head) * D + index % D];
+                const float4 m = mean4[idx4 & (D / 4 - 1)];
+                v.x -= m.x;
+                v.y -= m.y;
+                v.z -= m.z;
+                v.w -= m.w;
             }
         }
-        values[i] = value;
-        amax      = fmaxf(amax, fabsf(value));
+        values[i] = v;
+        amax      = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
     }
     amax = warp_reduce_max(amax);
     __shared__ float maxima[8];
@@ -118,10 +126,14 @@ static __global__ void sage_quantize(const float* input, const float* mean, int8
     __syncthreads();
     const float inverse_scale = 127.0f / maxima[0];
 #pragma unroll
-    for (int i = 0; i < VALUES; ++i) {
-        const int index = first + threadIdx.x + i * 256;
-        if (index < length * D) {
-            output[base + index] = int8_t(__float2int_rn(values[i] * inverse_scale));
+    for (int i = 0; i < V4; ++i) {
+        const int idx4 = first4 + threadIdx.x + i * 256;
+        if (idx4 < limit4) {
+            const uint32_t b0 = uint8_t(int8_t(__float2int_rn(values[i].x * inverse_scale)));
+            const uint32_t b1 = uint8_t(int8_t(__float2int_rn(values[i].y * inverse_scale)));
+            const uint32_t b2 = uint8_t(int8_t(__float2int_rn(values[i].z * inverse_scale)));
+            const uint32_t b3 = uint8_t(int8_t(__float2int_rn(values[i].w * inverse_scale)));
+            out32[idx4]       = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
         }
     }
 }
@@ -278,21 +290,43 @@ static void sage_attn(ggml_backend_cuda_context& ctx, ggml_tensor* dst) {
         static_cast<const float*>(k->data), km, ki, ks, lk);
 
     constexpr size_t shared_bytes = (128 + 64 + 64 * 2) * D;
-    auto kernel                   = sageattention::qk_int_sv_f16_attn_kernel<128, 64, 32, 64, D,
-                                                           sageattention::DataType::kInt8, sageattention::QuantGranularity::kPerWarp,
-                                                           sageattention::QuantGranularity::kPerWarp, float, false, half,
-                                                           sageattention::ComputeUnit::kTensorCore, sageattention::MaskMode::kNone, false, false>;
+    // On GeForce Ampere (sm_86), FP16 PV accumulation runs at 2x the F32-acc tensor rate
+    // and keeps register pressure low enough for full occupancy. Set GGML_CUDA_SAGE_ACC=0 for F32 acc.
+    static const bool pv_f16_acc = [] {
+        const char* env = getenv("GGML_CUDA_SAGE_ACC");
+        return env == nullptr || atoi(env) != 0;
+    }();
     float scale;
     memcpy(&scale, dst->op_params, sizeof(scale));
-    kernel<<<dim3(GGML_PAD(lq, 128) / 128, hq, batch), dim3(32, 4), shared_bytes, stream>>>(
-        qi, ki, static_cast<half*>(v->data), out, nullptr, qs, ks, nullptr,
-        lq, lk, hq / hk,
-        D * lq * hq, D, D * lq,
-        D * lk * hk, D, D * lk,
-        D * lk * hk, D, D * lk,
-        D * lq * hq, D * hq, D,
-        scale);
-    ggml_get_to_fp32_cuda(GGML_TYPE_F16)(out, static_cast<float*>(dst->data), ggml_nelements(dst), stream);
+    float* out_f32 = static_cast<float*>(dst->data);
+    if (pv_f16_acc) {
+        auto kernel = sageattention::qk_int_sv_f16_attn_kernel<128, 64, 32, 64, D,
+                                                               sageattention::DataType::kInt8, sageattention::QuantGranularity::kPerWarp,
+                                                               sageattention::QuantGranularity::kPerWarp, half, false, float,
+                                                               sageattention::ComputeUnit::kTensorCore, sageattention::MaskMode::kNone, false, false>;
+        kernel<<<dim3(GGML_PAD(lq, 128) / 128, hq, batch), dim3(32, 4), shared_bytes, stream>>>(
+            qi, ki, static_cast<half*>(v->data), out_f32, nullptr, qs, ks, nullptr,
+            lq, lk, hq / hk,
+            D * lq * hq, D, D * lq,
+            D * lk * hk, D, D * lk,
+            D * lk * hk, D, D * lk,
+            D * lq * hq, D * hq, D,
+            scale);
+    } else {
+        auto kernel = sageattention::qk_int_sv_f16_attn_kernel<128, 64, 32, 64, D,
+                                                               sageattention::DataType::kInt8, sageattention::QuantGranularity::kPerWarp,
+                                                               sageattention::QuantGranularity::kPerWarp, float, false, float,
+                                                               sageattention::ComputeUnit::kTensorCore, sageattention::MaskMode::kNone, false, false>;
+        kernel<<<dim3(GGML_PAD(lq, 128) / 128, hq, batch), dim3(32, 4), shared_bytes, stream>>>(
+            qi, ki, static_cast<half*>(v->data), out_f32, nullptr, qs, ks, nullptr,
+            lq, lk, hq / hk,
+            D * lq * hq, D, D * lq,
+            D * lk * hk, D, D * lk,
+            D * lk * hk, D, D * lk,
+            D * lq * hq, D * hq, D,
+            scale);
+    }
+    GGML_UNUSED(out);
 }
 
 bool ggml_cuda_sage_attn_supported(int device, const ggml_tensor* op) {

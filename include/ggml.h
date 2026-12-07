@@ -606,6 +606,7 @@ extern "C" {
         GGML_OP_QUANTIZE_I8_CONVROT,
         GGML_OP_SAGE_ATTN,
         GGML_OP_SOL_ATTN,
+        GGML_OP_SD_FUSED,
 
         GGML_OP_COUNT,
     };
@@ -2529,6 +2530,72 @@ extern "C" {
             struct ggml_tensor  * v,
             float                 scale,
             enum ggml_sage_attn_mode mode);
+
+    // Fused inference kernels for stable-diffusion.cpp graphs (CUDA-only).
+    enum ggml_sd_fused_op {
+        // y = act(x * rsqrt(mean_c(x^2) + eps) * gamma[c]) over the channel dim ne[3] of a
+        // contiguous [W, H, T, C] tensor; act is identity or SiLU. Output F32 or F16.
+        GGML_SD_FUSED_CHAN_RMS_NORM = 0,
+        // y = layer_norm(x) * (1 + p[:, r(t)]) for x [D, T, B], no affine;
+        // r(t) = 1 for tokens t < prefix_length, else 0. p is F32 [D, >=2] with ne[0] contiguous.
+        GGML_SD_FUSED_LN_MODULATE,
+        // y = x + h * tanh(p[:, r(t)]) with the same row selection.
+        GGML_SD_FUSED_GATED_RESIDUAL,
+        // Per-head RMSNorm (optional weight) then interleaved RoPE:
+        // x [D, H, L, N] -> y [D, L, H*N], pe F32 [2, 2, D/2, L] = [[cos, -sin], [sin, cos]].
+        GGML_SD_FUSED_RMS_ROPE,
+        // WanVAE DupUp3D upsampling shortcut with optional residual add:
+        // x [W, H, T, IC] -> y [W*fs, H*fs, T*ft - (first_chunk ? ft-1 : 0), OC] (+ add_src).
+        GGML_SD_FUSED_DUP_UP_3D,
+        // Fused nearest-2x spatial upsample + 3x3 stride-1 pad-1 conv2d + optional bias:
+        // w F16 [3, 3, IC, OC], x F32/F16 [IW, IH, IC, B], b F32 [OC] -> y F32 [2*IW, 2*IH, OC, B].
+        GGML_SD_FUSED_CONV2D_UP2X,
+    };
+
+    GGML_API struct ggml_tensor * ggml_sd_chan_rms_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * gamma,
+            float                 eps,
+            bool                  silu,
+            enum ggml_type        type);
+
+    GGML_API struct ggml_tensor * ggml_sd_ln_modulate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * p,
+            float                 eps,
+            int64_t               prefix_length);
+
+    GGML_API struct ggml_tensor * ggml_sd_rms_rope(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * pe,
+            float                 eps);
+
+    GGML_API struct ggml_tensor * ggml_sd_gated_residual(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * h,
+            struct ggml_tensor  * p,
+            int64_t               prefix_length);
+
+    GGML_API struct ggml_tensor * ggml_sd_dup_up_3d(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * add_src,
+            int64_t               out_channels,
+            int32_t               factor_t,
+            int32_t               factor_s,
+            bool                  first_chunk);
+
+    GGML_API struct ggml_tensor * ggml_sd_conv2d_up2x(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * b,
+            float                 scale);
 
     // Noncausal Sol-Attn: contiguous F32 Q/K/V [D=128, T, H, B], output [D, H, T, B].
     GGML_API struct ggml_tensor* ggml_sol_attn(

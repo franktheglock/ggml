@@ -1117,9 +1117,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "QUANTIZE_I8_CONVROT",
     "SAGE_ATTN",
     "SOL_ATTN",
+    "SD_FUSED",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1236,9 +1237,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "quantize_i8_convrot(x)",
     "sage_attn(x,y,z)",
     "sol_attn(x,y,z)",
+    "sd_fused(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5058,7 +5060,7 @@ struct ggml_tensor * ggml_conv_2d_direct(
     ne[2] = a->ne[3];
     ne[3] = b->ne[3];
 
-    struct ggml_tensor * result = ggml_new_tensor(ctx, b->type, 4, ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, b->type == GGML_TYPE_F16 ? GGML_TYPE_F32 : b->type, 4, ne);
 
     ggml_set_op_params_i32(result, 0, s0);
     ggml_set_op_params_i32(result, 1, s1);
@@ -5653,6 +5655,137 @@ struct ggml_tensor * ggml_sage_attn(
     result->src[2] = v;
     ggml_set_op_params(result, &scale, sizeof(scale));
     ggml_set_op_params_i32(result, 1, mode);
+    return result;
+}
+
+struct ggml_tensor * ggml_sd_chan_rms_norm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * gamma,
+        float                 eps,
+        bool                  silu,
+        enum ggml_type        type) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16);
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_F16);
+    GGML_ASSERT(gamma->type == GGML_TYPE_F32 && a->ne[3] % ggml_nelements(gamma) == 0);
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(gamma));
+    struct ggml_tensor * result = ggml_new_tensor(ctx, type, 4, a->ne);
+    result->op     = GGML_OP_SD_FUSED;
+    result->src[0] = a;
+    result->src[1] = gamma;
+    ggml_set_op_params_i32(result, 0, GGML_SD_FUSED_CHAN_RMS_NORM);
+    ggml_set_op_params_f32(result, 1, eps);
+    ggml_set_op_params_i32(result, 2, silu ? 1 : 0);
+    return result;
+}
+
+static void ggml_sd_check_mod_params(const struct ggml_tensor * x, const struct ggml_tensor * p, int64_t prefix_length) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT(p->type == GGML_TYPE_F32 && p->nb[0] == sizeof(float) && p->ne[0] == x->ne[0]);
+    GGML_ASSERT(prefix_length == 0 || p->ne[1] >= 2);
+    GGML_ASSERT(prefix_length >= 0 && prefix_length <= x->ne[1] && prefix_length <= INT32_MAX);
+    GGML_ASSERT(p->ne[2] == 1 || p->ne[2] == x->ne[2]);
+}
+
+struct ggml_tensor * ggml_sd_ln_modulate(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * p,
+        float                 eps,
+        int64_t               prefix_length) {
+    ggml_sd_check_mod_params(x, p, prefix_length);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, x->ne);
+    result->op     = GGML_OP_SD_FUSED;
+    result->src[0] = x;
+    result->src[1] = p;
+    ggml_set_op_params_i32(result, 0, GGML_SD_FUSED_LN_MODULATE);
+    ggml_set_op_params_f32(result, 1, eps);
+    ggml_set_op_params_i32(result, 2, (int32_t) prefix_length);
+    return result;
+}
+
+struct ggml_tensor * ggml_sd_gated_residual(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * h,
+        struct ggml_tensor  * p,
+        int64_t               prefix_length) {
+    ggml_sd_check_mod_params(x, p, prefix_length);
+    GGML_ASSERT(h->type == GGML_TYPE_F32 && ggml_is_contiguous(h) && ggml_are_same_shape(x, h));
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, x->ne);
+    result->op     = GGML_OP_SD_FUSED;
+    result->src[0] = x;
+    result->src[1] = p;
+    result->src[2] = h;
+    ggml_set_op_params_i32(result, 0, GGML_SD_FUSED_GATED_RESIDUAL);
+    ggml_set_op_params_i32(result, 2, (int32_t) prefix_length);
+    return result;
+}
+
+struct ggml_tensor * ggml_sd_rms_rope(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * pe,
+        float                 eps) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] % 2 == 0);
+    GGML_ASSERT(pe->type == GGML_TYPE_F32 && ggml_is_contiguous(pe));
+    GGML_ASSERT(pe->ne[0] == 2 && pe->ne[1] == 2 && pe->ne[2] == x->ne[0] / 2 && pe->ne[3] == x->ne[2]);
+    GGML_ASSERT(w == NULL || (w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && ggml_nelements(w) == x->ne[0]));
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[2], x->ne[1] * x->ne[3]);
+    result->op     = GGML_OP_SD_FUSED;
+    result->src[0] = x;
+    result->src[1] = pe;
+    result->src[2] = w;
+    ggml_set_op_params_i32(result, 0, GGML_SD_FUSED_RMS_ROPE);
+    ggml_set_op_params_f32(result, 1, eps);
+    return result;
+}
+
+struct ggml_tensor * ggml_sd_dup_up_3d(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * add_src,
+        int64_t               out_channels,
+        int32_t               factor_t,
+        int32_t               factor_s,
+        bool                  first_chunk) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT(factor_t >= 1 && factor_s >= 1 && out_channels > 0);
+    GGML_ASSERT((out_channels * factor_t * factor_s * factor_s) % x->ne[3] == 0);
+    const int64_t t_out = x->ne[2] * factor_t - (first_chunk ? (factor_t - 1) : 0);
+    GGML_ASSERT(t_out > 0);
+    struct ggml_tensor * result = ggml_new_tensor_4d(
+            ctx, GGML_TYPE_F32, x->ne[0] * factor_s, x->ne[1] * factor_s, t_out, out_channels);
+    GGML_ASSERT(add_src == NULL ||
+                (add_src->type == GGML_TYPE_F32 && ggml_is_contiguous(add_src) && ggml_are_same_shape(result, add_src)));
+    result->op     = GGML_OP_SD_FUSED;
+    result->src[0] = x;
+    result->src[1] = add_src;
+    ggml_set_op_params_i32(result, 0, GGML_SD_FUSED_DUP_UP_3D);
+    ggml_set_op_params_i32(result, 1, factor_t);
+    ggml_set_op_params_i32(result, 2, factor_s);
+    ggml_set_op_params_i32(result, 3, first_chunk ? 1 : 0);
+    return result;
+}
+
+struct ggml_tensor * ggml_sd_conv2d_up2x(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * b,
+        float                 scale) {
+    GGML_ASSERT(w->type == GGML_TYPE_F16 && ggml_is_contiguous(w) && w->ne[0] == 3 && w->ne[1] == 3);
+    GGML_ASSERT((x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_F16) && ggml_is_contiguous(x));
+    GGML_ASSERT(x->ne[2] == w->ne[2] && scale > 0.0f);
+    GGML_ASSERT(b == NULL || (b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_nelements(b) == w->ne[3]));
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, x->ne[0] * 2, x->ne[1] * 2, w->ne[3], x->ne[3]);
+    result->op     = GGML_OP_SD_FUSED;
+    result->src[0] = w;
+    result->src[1] = x;
+    result->src[2] = b;
+    ggml_set_op_params_i32(result, 0, GGML_SD_FUSED_CONV2D_UP2X);
+    ggml_set_op_params_f32(result, 1, scale);
     return result;
 }
 

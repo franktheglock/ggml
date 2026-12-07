@@ -53,12 +53,12 @@ __global__ void qk_int_sv_f16_attn_kernel(int8_t *__restrict__ Q, int8_t *__rest
   static_assert(K_GRAN == QuantGranularity::kPerBlock || K_GRAN == QuantGranularity::kPerWarp || K_GRAN == QuantGranularity::kPerThread, "K_GRAN must be kPerBlock, kPerWarp or kPerThread");
   static_assert(std::is_same<DTypeSVAccum, float>::value || !use_inst_buffer, "use_inst_buffer only supports DTypeSVAccum as float");
   static_assert(std::is_same<DTypeSVAccum, float>::value || std::is_same<DTypeSVAccum, half>::value, "DTypeSVAccum must be float or half");
-  static_assert(std::is_same<DTypeOut, half>::value || std::is_same<DTypeOut, nv_bfloat16>::value, "DTypeOut must be half or nv_bfloat16");
+  static_assert(std::is_same<DTypeOut, half>::value || std::is_same<DTypeOut, nv_bfloat16>::value || std::is_same<DTypeOut, float>::value, "DTypeOut must be half, nv_bfloat16, or float");
   static_assert(head_dim % 64 == 0, "head_dim must be a multiple of 64");
   static_assert(!fuse_v_mean || std::is_same<DTypeSVAccum, half>::value, "fuse_v_mean only supports half");
   static_assert(CTA_Q / CTA_K <= 2); // for efficient causal implementation
 
-  using DTypeOut2 = typename std::conditional<std::is_same<DTypeOut, half>::value, half2, nv_bfloat162>::type;
+  using DTypeOut2 = typename std::conditional<std::is_same<DTypeOut, nv_bfloat16>::value, nv_bfloat162, half2>::type;
 
   constexpr uint32_t num_warps_q = CTA_Q / WARP_Q;
   constexpr uint32_t num_warps_k = CTA_K / WARP_K;
@@ -593,7 +593,7 @@ __global__ void qk_int_sv_f16_attn_kernel(int8_t *__restrict__ Q, int8_t *__rest
 #pragma unroll
         for (uint32_t k = 0; k < 4; k++)
         {
-          if constexpr (std::is_same<DTypeOut, half>::value)
+          if constexpr (std::is_same<DTypeOut, half>::value || std::is_same<DTypeOut, float>::value)
           {
             ((half2*)RO_f16)[k] = __float22half2_rn(((float2*)RO[fq][fv])[k]);
           }
@@ -638,7 +638,20 @@ __global__ void qk_int_sv_f16_attn_kernel(int8_t *__restrict__ Q, int8_t *__rest
     {
       if (O_load_idx_lane_base < qo_len)
       {
-        smem_O.store_128b(offset_O, O_lane_ptr);
+        if constexpr (std::is_same<DTypeOut, float>::value)
+        {
+          const uint4  h8 = *reinterpret_cast<const uint4*>(smem_O.base + offset_O);
+          const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&h8.x));
+          const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&h8.y));
+          const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&h8.z));
+          const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&h8.w));
+          reinterpret_cast<float4*>(O_lane_ptr)[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+          reinterpret_cast<float4*>(O_lane_ptr)[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+        }
+        else
+        {
+          smem_O.store_128b(offset_O, O_lane_ptr);
+        }
       }
       O_lane_ptr += (global_to_shared_line_lanes_O * PACK_SIZE_O);
       offset_O = smem_O.advance_offset_by_column<global_to_shared_line_lanes_O>(offset_O);
